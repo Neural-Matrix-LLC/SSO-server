@@ -10,6 +10,7 @@ password reset, hosted login / PKCE).
 
 - [1. Basics](#1-basics)
 - [2. Client developers](#2-client-developers)
+- [2.0 Contract for any language](#20-contract-for-any-language)
 - [3. Service developers](#3-service-developers)
 - [4. Endpoint reference](#4-endpoint-reference)
 - [5. Token claims](#5-token-claims)
@@ -23,10 +24,12 @@ password reset, hosted login / PKCE).
 ## 1. Basics
 
 - Base URL = the SSO issuer, e.g. `https://sso.example.com`. No trailing slashes on paths.
-- JSON only: send `Content-Type: application/json` (else 415), accept JSON (else 406).
+- JSON only. A request body is a JSON object with `Content-Type: application/json` (else 415). Omit `Accept`, or send a value that allows JSON (else 406). Headers, fields and call order: [§2.0](#20-contract-for-any-language).
 - Errors are always `{"error": "<code>", "detail": "<text>"}`.
 - Tokens: RS256 JWTs with `kid` header. Access token 15 min (`expires_in: 900` by default), refresh token 7 days,
   rotated on every refresh (the old one is blacklisted).
+- Signing keys stay on the server. A client does not install the private-key file or the public-key file ([§2.0](#20-contract-for-any-language)).
+- TLS: call `https://`. A client has no client certificate and no private CA file of its own. A public CA (Let's Encrypt) is already in the system trust store. The dev self-signed certificate must be trusted explicitly ([§2.0](#20-contract-for-any-language)).
 - Rate limits (defaults): login 10/min per IP and 5/min per username; refresh + logout 60/min per IP. 429 carries
   `Retry-After`.
 
@@ -40,6 +43,168 @@ flowchart LR
 ```
 
 ## 2. Client developers
+
+§2.0 is the contract: the settings a client depends on, every header and body field, and the order of calls. The curl, JavaScript and Python later in this section are examples of that contract.
+
+### 2.0 Contract for any language
+
+Any HTTP client can implement this. Paths are joined onto the issuer with no extra slash: `{issuer}/api/v1/auth/login`.
+
+#### Settings the client depends on
+
+These are server settings (`ssoproject/settings.py`). The client does not send their names. Ask the operator for any value that is not the default. An unmodified server behaves as the defaults say.
+
+| Setting | Default | What the client does about it |
+|---|---|---|
+| `SSO_ISSUER` | required public base URL, no trailing slash | Base URL of every call. The host must also be in `SSO_ALLOWED_HOSTS`, or the SSO answers 400 `invalid_request`. |
+| `SSO_SSL_REDIRECT` | on when the server is not in debug | Call `https://`. A client that follows the HTTP→HTTPS 301 can turn a POST into a GET. `/healthz` answers on HTTP as well. |
+| `SSO_CORS_ALLOWED_ORIGINS` | empty | Browser mode. The page origin (scheme, host, port, no path) must be one entry, character for character. |
+| `SSO_COOKIE_NAME` | `sso_refresh` (fixed) | Browser mode. The HTTP stack stores it. It is HttpOnly, so application code cannot read it. |
+| `SSO_COOKIE_PATH` | `/api/v1/auth/` (fixed) | The cookie is sent only to URLs under that path. |
+| `SSO_COOKIE_DOMAIN` | unset (host-only) | The cookie belongs to the issuer host. |
+| `SSO_COOKIE_SECURE` | `true` | The browser stores the cookie on HTTPS. |
+| `SSO_COOKIE_SAMESITE` | `Lax` | A Lax cookie is sent on same-site calls (`https://app.example.com` → `https://sso.example.com`). A page on another registrable domain does not send it on `fetch`. That deployment needs the operator to set `SSO_COOKIE_SAMESITE=None` (`Secure` stays true). |
+| `SSO_ACCESS_TTL_MIN` | `15` | Returned as `expires_in` (seconds) on login and refresh. Schedule the next refresh from `expires_in`. |
+| `SSO_REFRESH_TTL_DAYS` | `7` | Not a response field. The refresh token, and in browser mode the cookie `Max-Age`, lasts this long from the login or refresh that issued it (604800 seconds at the default). Each successful refresh replaces it and starts the window again. After a gap longer than the window, refresh returns 401 and the user logs in again. |
+| `SSO_AUDIENCE` | `myfin-services` | User clients do not send it. A service that verifies tokens locally must expect this `aud` (§3.2). |
+| `SSO_IP_BINDING_MODE` | `NOIP` | The client does not send the `cip` claim. `ENFORCE`: refresh, or a service introspect, from a different IP revokes the session (401 / `active: false`) and the user logs in again. `WARNING`: the call is allowed and logged. A BFF sends the browser's IP as `client_ip` so the bound address is the user's. |
+| `SSO_REFRESH_REUSE_GRACE_SECONDS` | `10` | A second use of the same refresh token inside this window is 401 and the session stays. After the window the session is revoked. Keep one refresh in flight per session. |
+| `SSO_THROTTLE_LOGIN` | `10/min` per IP | 429 `rate_limited` and a `Retry-After` header (integer seconds). |
+| `SSO_THROTTLE_LOGIN_USER` | `5/min` per username | Same 429 shape. Counts the username, not the IP. |
+| `SSO_THROTTLE_REFRESH` | `60/min` per IP | Covers `/refresh` and `/logout`. |
+
+#### What the client itself is configured with
+
+| | Browser SPA | Native, CLI, script, MCP | BFF (your server logs the user in) |
+|---|---|---|---|
+| Base URL | issuer | issuer | issuer |
+| `client` on login | omit, or `"browser"` | `"native"` | `"native"` |
+| Refresh token lives in | the cookie, stored by the HTTP stack | `refresh_token` in the response, then a keychain or equivalent | your server-side session |
+| Access token lives in | memory | memory | your server-side session |
+| Also required | the page origin listed in `SSO_CORS_ALLOWED_ORIGINS`; credentialed requests | | ServiceClient `client_id` and `client_secret`; the end-user IP as `client_ip` on login, refresh and logout |
+
+`"native"` is required off-browser. The default `"browser"` puts the refresh token only in `Set-Cookie` and omits `refresh_token` from the JSON. Keep both tokens out of `localStorage`, query strings and logs.
+
+#### Signing keys
+
+`scripts/gen_keys.sh` writes two PEM files for the SSO process only: `NAME.private.pem` (`SSO_JWT_PRIVATE_KEY`) and `NAME.public.pem` (`SSO_JWT_PUBLIC_KEYS`). The server signs every access token and refresh token with the private key (RS256) and publishes the matching public key at `GET {issuer}/.well-known/jwks.json`.
+
+A client does not receive either file and does not configure a path to them. Login, refresh, logout and `/me` succeed with the issuer URL and the credentials in the table above.
+
+| Caller | What authenticates the call | SSO key files |
+|---|---|---|
+| Browser, native app, CLI, script, MCP client | Username and password, then `Authorization: Bearer <access token>` | None |
+| BFF | Those, plus ServiceClient Basic and `client_ip` | None |
+| Service that verifies the JWT itself | The user's access token | None on disk. Read the public keys from `{issuer}/.well-known/jwks.json` (§3.2). |
+| Service that calls introspect | ServiceClient `client_id` and `client_secret` | None. The SSO checks the signature. |
+
+The access token is the credential a service accepts. The private key is what lets the SSO mint tokens, so it stays on the server. When the operator rotates keys, the JWKS document gains the new public key and a verifier refetches it (§3.4). No client is redeployed with a new PEM file.
+
+A paired device (§9) has a separate Ed25519 key of its own. The device keeps that private key and registers only the public key at `POST /api/v1/devices`. That key is the device's assertion key, not the SSO signing key.
+
+#### TLS
+
+The API is HTTPS. It is not mutual TLS: a client does not present a client certificate, and it is not given a CA certificate of its own.
+
+Trust the certificate the server presents, and leave verification on:
+
+| Server certificate | What the client trusts |
+|---|---|
+| Public CA (Let's Encrypt or another CA already in the system trust store) | Nothing extra. Pass the `https://` issuer URL. The Python `sso-client` package does this: `httpx` uses the default trust store, and `SSOConfig` has no CA setting. |
+| Dev / bootstrap self-signed certificate (`docker/certs/selfsigned.crt`, or `SSO_CERTS_DIR` / `SSO_TLS_CERT_FILE`) | That file, as a trust anchor. `curl --cacert docker/certs/selfsigned.crt`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, or the HTTP client's verify option. `scripts/sso_login_check.py` pins this file for the issuer host unless you pass `--cacert` or `--insecure`. |
+
+`SSO_DB_SSL_CA` is the CA the SSO server uses for MySQL. `SSO_WEBHOOK_CA_FILE` is the CA the SSO server uses when it calls a webhook receiver. Neither is a setting for a client calling the SSO. The JWT PEM files in [Signing keys](#signing-keys) sign tokens; they do not authenticate the TLS connection.
+
+#### Rules on every call
+
+- A body is one JSON object, UTF-8, with `Content-Type: application/json`. A form body is 415. A JSON array or a JSON string is 400. Cookie-mode refresh and logout send `{}`; an empty body labelled `application/json` is 400.
+- Omit `Accept`, or send a value that allows `application/json` (`application/json`, `*/*`). `Accept: text/html` is 406 `not_acceptable`.
+- Unknown JSON fields are ignored. A wrong type, a value that is too long, or a `client` other than `browser` or `native` is 400 `invalid_request`.
+- `username` is trimmed. `password` is not: spaces in it count.
+- `204` (logout, logout-all) has an empty body. Read the status before parsing JSON.
+- Login and refresh responses carry `Cache-Control: no-store` and `Pragma: no-cache`.
+- `401` from login, refresh or logout can include `WWW-Authenticate: Basic realm="sso-service-client"`. `401` from `/me` and `/logout-all` can include `WWW-Authenticate: Bearer realm="sso", error="invalid_token"`.
+- Browser mode: the browser sets `Origin`. The page must be an allowed origin, and the call must be credentialed so the cookie is stored and sent (`credentials: "include"`, or a cookie jar). A non-browser stack that uses cookie mode sends `Origin` itself, equal to an allowed origin, and stores `Set-Cookie`.
+- Native mode is selected by a non-empty `refresh_token` in the body. `Origin` is not checked then. A refresh or logout body without `refresh_token` and without an allowed `Origin` is 403 `origin_not_allowed`.
+- Send one `Authorization` scheme. `/me` and `/logout-all` use `Bearer <access token>`. A BFF uses `Basic` with `base64(UTF-8(client_id + ":" + client_secret))` on login, refresh and logout. The user's password is a JSON field, not the Basic password. A refresh token is not a Bearer token.
+- From a browser, `Content-Type` and `Authorization` are on the CORS allow-list. `X-SSO-Reauth`, `X-Request-ID`, `X-SSO-User-Token` and `X-SSO-Client-IP` are not, so a page on another origin cannot send them. Those headers belong to server-side callers (§8, §9).
+
+#### Fields
+
+Login, `POST /api/v1/auth/login`:
+
+| Field | Required | Notes |
+|---|---|---|
+| `username` | yes | String, ≤ 254. A value containing `@` is looked up as an email, case-insensitively, and matches only when exactly one user has that email. |
+| `password` | yes | String, ≤ 4096. |
+| `client` | no | `"browser"` (default) or `"native"`. |
+| `client_ip` | no | Used only when `Authorization: Basic` names an active ServiceClient. Any other caller: the field is ignored. With valid Basic, a non-IP value is 400. Omitted with valid Basic: the SSO uses the TCP peer. |
+
+Refresh, `POST /api/v1/auth/refresh`, and logout, `POST /api/v1/auth/logout`:
+
+| Field | Required | Notes |
+|---|---|---|
+| `refresh_token` | native: yes. browser: omit | String, ≤ 8192. A non-empty value selects native mode. |
+| `client_ip` | no | Same rule as login. Send the same end-user IP you sent at login, on refresh and on logout. |
+| `keep_jobs` | logout only | JSON boolean, default `false`. `"true"`, `1` and `"yes"` are 400 and the session is left as it was. |
+
+`POST /api/v1/auth/logout-all` and `GET /api/v1/auth/me` take no body. Both send `Authorization: Bearer <access token>`.
+
+`200` from login and refresh:
+
+| Field | Notes |
+|---|---|
+| `access_token` | RS256 JWT |
+| `token_type` | `"Bearer"` |
+| `expires_in` | Access-token lifetime in seconds |
+| `user` | `id` (number), `username`, `email`, `first_name`, `last_name`, `is_staff` (boolean), `groups` (sorted names), `perms` (sorted `application.*` strings) |
+| `refresh_token` | Present in native mode. Absent in browser mode; the refresh token is the `Set-Cookie` |
+
+`user.id` is a JSON number. The access token's `sub` is that id written as a decimal string (`42` and `"42"` are the same user). `GET /me` returns this user object as the whole body, re-read from the database. The login and refresh `user` is a snapshot taken at issue time.
+
+Browser `Set-Cookie` (defaults): `sso_refresh=<jwt>; HttpOnly; Secure; SameSite=Lax; Path=/api/v1/auth/; Max-Age=604800`.
+
+#### Suggested sequence
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant C as Client
+  participant SSO as SSO-server
+  participant Svc as Service
+  Note over C,SSO: App start. Browser sends the cookie. Native and BFF send the stored refresh token.
+  C->>SSO: POST /api/v1/auth/refresh
+  alt 200
+    SSO-->>C: new access_token and a new refresh token
+  else 401 or 403
+    C->>SSO: POST /api/v1/auth/login
+    SSO-->>C: access_token, user, refresh token
+  end
+  opt current groups and perms
+    C->>SSO: GET /api/v1/auth/me
+    SSO-->>C: user
+  end
+  C->>Svc: Authorization Bearer access_token
+  alt service answers 401
+    C->>SSO: POST /api/v1/auth/refresh
+    SSO-->>C: new tokens
+    C->>Svc: retry that call once
+  else service answers 403
+    Note over C: the user lacks the permission; leave the session in place
+  end
+  Note over C,SSO: One refresh in flight, about 60 seconds before expires_in
+  C->>SSO: POST /api/v1/auth/logout
+  SSO-->>C: 204
+```
+
+1. **Restore**, on startup. Browser: `{}` with credentials. Native: `{"refresh_token":"<stored>"}`. BFF: that native body, plus `Authorization: Basic` and `"client_ip":"<end-user IP>"`. On `200`, replace the access token. In native and BFF mode, store the new `refresh_token` before any other SSO call. On `401` or `403`, go to step 2. On `429` or `5xx`, keep the current access token until `expires_in` and retry later (§2.7).
+2. **Login**, when restore did not return 200. Browser: `{"username":"…","password":"…"}`. Native: add `"client":"native"`. BFF: the native body, Basic, and `client_ip` set to the browser IP your services will later report. On `200`, store tokens as in the table above. This `sid` is a new session.
+3. **`GET /api/v1/auth/me`** when the UI needs current `groups` and `perms`. `Authorization: Bearer <access token>`.
+4. **Call the service** with `Authorization: Bearer <access token>`. This request goes to the service, not to the SSO. On `401`, run step 5 once and retry the service call once. On `403`, show the missing permission and do not refresh.
+5. **Refresh**, one at a time, about 60 seconds before `expires_in` runs out, and after a service `401`. Same bodies as step 1. On `401` or `403` from refresh, drop the session and return to step 2.
+6. **Logout.** This device: browser `{}` or `{"keep_jobs":true}`; native includes `refresh_token`; BFF also sends Basic and `client_ip`. Expect `204`, then drop the access token. Everywhere: `POST /api/v1/auth/logout-all` with the Bearer access token (browser: credentials included, so the cookie is cleared), then drop the access token.
+
+`keep_jobs: true` still ends the SSO session. Services then detach that session's long-running jobs instead of stopping them (§2.6).
 
 ### 2.1 Choose a mode
 
@@ -252,7 +417,7 @@ def with_backoff(call, tries=5):
 
 ### 3.1 Register your service
 
-Ask an SSO admin to run (or do it in the SSO admin UI at `/<SSO_ADMIN_UI_PATH>services/new/` once v1.3d ships, or in
+Ask an SSO admin to run (or do it in the SSO admin UI at `/<SSO_ADMIN_UI_PATH>services/new/`, or in
 Django admin at `/<SSO_ADMIN_PATH>`):
 
 ```bash
@@ -266,9 +431,12 @@ python manage.py register_service reporting --name "Reporting" --app app2 \
 access…* on the user or group list). Codenames match `^[a-z][a-z0-9_]{1,62}$`.
 You receive: issuer, JWKS URL (`<issuer>/.well-known/jwks.json`), audience (`myfin-services` unless configured
 otherwise; one token is valid for all services), `client_id` / `client_secret`, and your permission name.
-`--notify-url` stores your future webhook endpoint (HTTPS); nothing is sent before v1.3c.
+`--notify-url` stores the HTTPS webhook endpoint (§10). Deliveries start after an operator creates a notify
+secret (`rotate-notify-secret` or `manage.py rotate_notify_secret`) and the webhook worker is running.
 
 ### 3.2 Verify tokens locally (JWKS)
+
+Do not copy `NAME.private.pem` or `NAME.public.pem` onto the service. Fetch the public keys from the JWKS URL. The private key never leaves the SSO server (§2.0).
 
 Checklist:
 
